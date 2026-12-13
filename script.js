@@ -1,5 +1,13 @@
 (() => {
-  const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const preference = matchMedia('(prefers-reduced-motion: reduce)');
+  let reducedMotion = preference.matches;
+  preference.addEventListener('change', () => {
+    reducedMotion = preference.matches;
+    if (reducedMotion) cancelActiveScroll();
+  });
+  if (!('PageRevealEvent' in window) || location.protocol === 'file:') {
+    document.documentElement.classList.add('simple-arrival');
+  }
   const gsap = window.gsap || null;
   const scrollToPlugin = window.ScrollToPlugin || null;
   if (gsap) {
@@ -98,28 +106,10 @@
     try { target.focus({ preventScroll: true }); }
     catch { target.focus(); window.scrollTo(0, beforeFocus); }
   };
-  const pagePosition = () => `${window.location.pathname}${window.location.search}`;
   const findHashTarget = (hash) => {
     try { return document.getElementById(decodeURIComponent(hash.slice(1))); }
     catch { return document.getElementById(hash.slice(1)); }
   };
-
-  // Complete a same-document anchor after a cross-page anchor link's top-to-top transition.
-  try {
-    const pending = JSON.parse(sessionStorage.getItem('ntg-pending-scroll') || 'null');
-    if (pending && pending.path === pagePosition()) {
-      sessionStorage.removeItem('ntg-pending-scroll');
-      if (pending.hash) {
-        const destination = findHashTarget(pending.hash);
-        if (destination) {
-          history.replaceState(history.state, '', `${pagePosition()}${pending.hash}`);
-          requestFrame(() => scrollToY(targetScrollY(destination)).then((completed) => {
-            if (completed) focusAfterScroll(destination);
-          }));
-        }
-      }
-    }
-  } catch { /* Navigation still works normally when session storage is unavailable. */ }
 
   document.addEventListener('click', (event) => {
     const origin = event.target instanceof Element ? event.target : null;
@@ -127,46 +117,71 @@
     if (!link || event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
     if (link.target && link.target !== '_self' || link.hasAttribute('download')) return;
     const destination = new URL(link.href, window.location.href);
-    if (destination.origin !== window.location.origin) return;
-
-    const samePage = destination.pathname === window.location.pathname && destination.search === window.location.search;
-    if (samePage && destination.hash) {
-      const target = findHashTarget(destination.hash);
-      if (!target) return;
-      event.preventDefault();
-      if (reducedMotion) {
-        history.pushState(history.state, '', destination.hash);
-        window.scrollTo(0, targetScrollY(target));
-        focusAfterScroll(target);
-        return;
-      }
-      history.pushState(history.state, '', destination.hash);
-      scrollToY(targetScrollY(target)).then((completed) => {
-        if (completed) focusAfterScroll(target);
-      });
-      return;
-    }
-
-    if (samePage || destination.pathname === window.location.pathname && destination.search === window.location.search) return;
+    // Native navigation keeps the old viewport, hash, and Back position intact.
+    if (destination.origin !== location.origin || destination.pathname !== location.pathname ||
+        destination.search !== location.search || !destination.hash) return;
+    const target = findHashTarget(destination.hash);
+    if (!target) return;
     event.preventDefault();
-    const destinationPath = `${destination.pathname}${destination.search}`;
-    const pending = { path: destinationPath, hash: destination.hash };
-    try { sessionStorage.setItem('ntg-pending-scroll', JSON.stringify(pending)); }
-    catch { window.location.assign(destination.href); return; }
-
-    if (reducedMotion) {
-      const targetUrl = `${destinationPath}${destination.hash}`;
-      window.location.assign(targetUrl);
-      return;
-    }
-    scrollToY(0).then((completed) => {
-      if (!completed) {
-        try { sessionStorage.removeItem('ntg-pending-scroll'); } catch { /* Ignore unavailable storage. */ }
-        return;
-      }
-      window.location.assign(destinationPath);
+    cancelActiveScroll();
+    if (destination.hash !== location.hash) history.pushState(history.state, '', destination.hash);
+    scrollToY(targetScrollY(target)).then(done => {
+      if (done) focusAfterScroll(target);
     });
   });
+
+  // Read layout once per frame, then ease only the decorative layers.
+  const layers = [...document.querySelectorAll(
+    '.art, .pitch, .editorial, .home-service-card, .contact-image, .brand-story-image, .service-detail-photo, .legal-content'
+  )].map(box => {
+    const hero = box.matches('.art,.pitch');
+    const legal = box.matches('.legal-content');
+    return { box: hero ? box.closest('.atlas') : box,
+      layer: hero || legal ? box : box.querySelector('img'),
+      speed: hero ? (box.matches('.art') ? .25 : .065) : 0,
+      legal, value: 0 };
+  }).filter(item => item.layer);
+  let pendingFrame = 0, previousTime = 0;
+  function scheduleDepth() {
+    if (!pendingFrame && !reducedMotion) pendingFrame = requestFrame(updateDepth);
+  }
+  function updateDepth(now) {
+    pendingFrame = 0;
+    if (reducedMotion) return;
+    const height = innerHeight;
+    const strength = innerWidth <= 760 ? .54 : 1;
+    const ease = 1 - Math.exp(-Math.min(100, now - previousTime) / 65);
+    previousTime = now;
+    const updates = [];
+    for (const item of layers) {
+      const rect = item.box.getBoundingClientRect();
+      if (rect.bottom < -60 || rect.top > height + 60) continue;
+      const progress = Math.max(-1, Math.min(1, (height - 2*rect.top - rect.height)/(height + rect.height)));
+      let goal = progress * Math.min(26, rect.height * .052);
+      if (item.speed) goal = Math.min(145, Math.max(0, -rect.top) * item.speed);
+      if (item.legal) goal = Math.max(0, -rect.top) * .62;
+      updates.push([item, goal * strength]);
+    }
+    for (const [item, goal] of updates) {
+      const diff = goal - item.value;
+      if (Math.abs(diff) > .15) {
+        item.value += diff * ease;
+        scheduleDepth();
+      } else item.value = goal;
+      item.layer.style.setProperty('--depth', item.value.toFixed(2) + 'px');
+    }
+  }
+  for (const type of ['scroll','resize','pageshow','load']) {
+    window.addEventListener(type, scheduleDepth, {passive:true});
+  }
+  preference.addEventListener('change', () => {
+    for (const item of layers) {
+      item.value = 0;
+      item.layer.style.removeProperty('--depth');
+    }
+    scheduleDepth();
+  });
+  scheduleDepth();
 
   // Preserve browser Home/End behavior on the page while smoothing those page-level jumps.
   window.addEventListener('keydown', (event) => {
@@ -227,6 +242,9 @@
       navigation.classList.remove('is-open');
       if (restoreFocus) menuButton.focus();
     };
+    document.addEventListener('click', event => {
+      if (!event.target.closest('.site-header')) closeMenu();
+    });
     menuButton.addEventListener('click', () => {
       const open = menuButton.getAttribute('aria-expanded') !== 'true';
       menuButton.setAttribute('aria-expanded', String(open));
@@ -242,26 +260,6 @@
         closeMenu(true);
       }
     });
-  }
-
-  // The catalog globe has a restrained pointer parallax on desktop; touch and reduced-motion stay static.
-  const heroVisual = document.querySelector('.hero-visual');
-  const emblem = document.querySelector('.hero-emblem-wrap');
-  if (heroVisual && emblem && !reducedMotion && window.matchMedia('(hover: hover) and (pointer: fine)').matches) {
-    let frame = 0;
-    const moveX = gsap ? gsap.quickTo(emblem, 'x', { duration: 0.55, ease: 'power3.out' }) : null;
-    const moveY = gsap ? gsap.quickTo(emblem, 'y', { duration: 0.55, ease: 'power3.out' }) : null;
-    heroVisual.addEventListener('pointermove', (event) => {
-      if (frame) cancelFrame(frame);
-      frame = requestFrame(() => {
-        const bounds = heroVisual.getBoundingClientRect();
-        const x = (event.clientX - bounds.left) / bounds.width - 0.5;
-        const y = (event.clientY - bounds.top) / bounds.height - 0.5;
-        if (gsap) { moveX(x * 9); moveY(y * 7); }
-        else emblem.style.transform = `translate3d(${(x * 9).toFixed(1)}px, ${(y * 7).toFixed(1)}px, 0)`;
-      });
-    }, { passive: true });
-    heroVisual.addEventListener('pointerleave', () => { if (gsap) { moveX(0); moveY(0); } else emblem.style.transform = ''; }, { passive: true });
   }
 
   // A soft gold/teal light follows the pointer over editorial cards on fine pointers only.
@@ -294,7 +292,7 @@
     });
 
     // Small image drift and a local highlight follow the pointer without changing layout dimensions.
-    document.querySelectorAll('.hero-photo, .home-service-card, .page-hero-image, .service-detail-photo, .industry-card, .brand-story-image, .contact-image').forEach((frame) => {
+    document.querySelectorAll('.editorial, .home-service-card, .service-detail-photo, .industry-card, .brand-story-image, .contact-image').forEach((frame) => {
       const image = frame.querySelector(':scope > img');
       if (!image) return;
       frame.classList.add('pointer-photo');
@@ -407,7 +405,7 @@
 
   if (supportsDialog) {
     const photoTriggerPairs = [];
-    document.querySelectorAll('.hero-photo img, .page-hero-image img, .service-detail-photo img, .industry-card img, .brand-story-image img, .contact-image img').forEach((photo) => {
+    document.querySelectorAll('.editorial img, .service-detail-photo img, .industry-card img, .brand-story-image img, .contact-image img').forEach((photo) => {
       if (!photo.alt || photo.closest('a')) return;
       const trigger = document.createElement('button');
       trigger.className = 'photo-zoom-trigger';
